@@ -22,9 +22,11 @@ public class TicketServiceImpl implements TicketService {
     private final IssueCategoryRepository issueCategoryRepository;
     private final FeedbackRepository feedbackRepository;
 
+
     /* ================= CREATE TICKET ================= */
     @Override
     public Ticket createTicket(Long customerId, String description, String issueCategoryName) {
+
         User customer = userRepository.findById(customerId)
                 .orElseThrow(() -> new RuntimeException("Customer not found"));
 
@@ -43,6 +45,11 @@ public class TicketServiceImpl implements TicketService {
                 .build();
 
         Ticket saved = ticketRepository.save(ticket);
+        // 2️⃣ generate business ticket id
+        String ticketId = String.format("T-%03d", saved.getId());
+        saved.setTicketId(ticketId);
+
+        ticketRepository.save(saved);
 
         ticketActionLogRepository.save(
                 TicketActionLog.builder()
@@ -66,19 +73,14 @@ public class TicketServiceImpl implements TicketService {
         User agent = userRepository.findById(userId)
                 .orElseThrow(() -> new RuntimeException("User not found"));
 
-        // ❗ BLOCK ONLY IF BOTH ARE ALREADY SET
-        if (ticket.getPriority() != null && ticket.getSeverity() != null) {
-            throw new RuntimeException("Priority & Severity already set");
-        }
-
         boolean updated = false;
 
-        if (priority != null && !priority.isBlank() && ticket.getPriority() == null) {
+        if (priority != null && !priority.isBlank() && (ticket.getPriority() == null || ticket.getPriority().isBlank())) {
             ticket.setPriority(priority);
             updated = true;
         }
 
-        if (severity != null && !severity.isBlank() && ticket.getSeverity() == null) {
+        if (severity != null && !severity.isBlank() && (ticket.getSeverity() == null || !ticket.getSeverity().isBlank())) {
             ticket.setSeverity(severity);
             updated = true;
         }
@@ -87,8 +89,9 @@ public class TicketServiceImpl implements TicketService {
             throw new RuntimeException("Nothing to update");
         }
 
-        // ✅ SET SLA ONLY WHEN BOTH ARE PRESENT
-        if (ticket.getPriority() != null && ticket.getSeverity() != null) {
+        // SET SLA ONLY WHEN BOTH ARE PRESENT
+        if (ticket.getPriority() != null && ticket.getSeverity() != null && !ticket.getSeverity().isBlank()) {
+
             SLA sla = slaRepository.findByPriorityAndSeverity(
                     ticket.getPriority(),
                     ticket.getSeverity()
@@ -103,6 +106,14 @@ public class TicketServiceImpl implements TicketService {
 
             ticket.setSlaDueTime(LocalDateTime.now().plusHours(sla.getResolutionHours()));
             ticket.setSlaBreached(false);
+
+            // MOVE TO IN_PROGRESS ONLY IF ENGINEER EXISTS
+            if (ticket.getStatus() == TicketStatus.OPEN &&
+                    ticket.getAssignedEngineer() != null &&
+                ticket.getSeverity() != null &&
+                        !ticket.getSeverity().isBlank()){
+                ticket.setStatus(TicketStatus.IN_PROGRESS);
+            }
         }
 
         ticket.setUpdatedAt(LocalDateTime.now());
@@ -121,10 +132,10 @@ public class TicketServiceImpl implements TicketService {
         return updatedTicket;
     }
 
-
     /* ================= ASSIGN ENGINEER ================= */
     @Override
     public Ticket assignEngineer(Long ticketId, Long engineerId, Long performedByUserId) {
+
         Ticket ticket = ticketRepository.findById(ticketId)
                 .orElseThrow(() -> new RuntimeException("Ticket not found"));
 
@@ -139,7 +150,15 @@ public class TicketServiceImpl implements TicketService {
                 .orElseThrow(() -> new RuntimeException("User not found"));
 
         ticket.setAssignedEngineer(engineer);
-        ticket.setStatus(TicketStatus.IN_PROGRESS);
+        ticket.setAssignedAt(LocalDateTime.now());
+
+        // MOVE TO IN_PROGRESS ONLY IF PRIORITY + SEVERITY EXIST
+        if (ticket.getStatus() == TicketStatus.OPEN &&
+                ticket.getPriority() != null &&
+                ticket.getSeverity() != null) {
+            ticket.setStatus(TicketStatus.IN_PROGRESS);
+        }
+
         ticket.setUpdatedAt(LocalDateTime.now());
 
         Ticket updated = ticketRepository.save(ticket);
@@ -159,6 +178,7 @@ public class TicketServiceImpl implements TicketService {
     /* ================= UPDATE STATUS ================= */
     @Override
     public Ticket updateStatus(Long ticketId, String status, Long userId) {
+
         Ticket ticket = ticketRepository.findById(ticketId)
                 .orElseThrow(() -> new RuntimeException("Ticket not found"));
 
@@ -166,6 +186,18 @@ public class TicketServiceImpl implements TicketService {
                 .orElseThrow(() -> new RuntimeException("User not found"));
 
         TicketStatus newStatus = TicketStatus.valueOf(status);
+
+        // FINAL SAFETY LOCK
+        if (newStatus == TicketStatus.IN_PROGRESS) {
+            if (ticket.getAssignedEngineer() == null ||
+                    ticket.getPriority() == null ||
+                    ticket.getSeverity() == null) {
+                throw new RuntimeException(
+                        "Cannot move to IN_PROGRESS until Engineer, Priority and Severity are set"
+                );
+            }
+        }
+
         ticket.setStatus(newStatus);
         ticket.setUpdatedAt(LocalDateTime.now());
 
@@ -174,10 +206,13 @@ public class TicketServiceImpl implements TicketService {
             if (!feedbackExists) {
                 throw new RuntimeException("Cannot close ticket before customer feedback");
             }
+            ticket.setClosedAt(LocalDateTime.now());
+
         }
 
         if (newStatus == TicketStatus.RESOLVED && ticket.getSlaDueTime() != null) {
             ticket.setSlaBreached(LocalDateTime.now().isAfter(ticket.getSlaDueTime()));
+            ticket.setResolvedAt(LocalDateTime.now());
         }
 
         Ticket updated = ticketRepository.save(ticket);
@@ -197,6 +232,7 @@ public class TicketServiceImpl implements TicketService {
     /* ================= REOPEN TICKET ================= */
     @Override
     public Ticket reopenTicket(Long ticketId, Long performedByUserId) {
+
         Ticket ticket = ticketRepository.findById(ticketId)
                 .orElseThrow(() -> new RuntimeException("Ticket not found"));
 
@@ -267,32 +303,23 @@ public class TicketServiceImpl implements TicketService {
         List<Ticket> tickets = ticketRepository.findAll();
         LocalDateTime now = LocalDateTime.now();
 
-        long total = tickets.size();
-        long open = tickets.stream().filter(t -> t.getStatus() == TicketStatus.OPEN).count();
-        long inProgress = tickets.stream().filter(t -> t.getStatus() == TicketStatus.IN_PROGRESS).count();
-        long resolved = tickets.stream().filter(t -> t.getStatus() == TicketStatus.RESOLVED).count();
-        long closed = tickets.stream().filter(t -> t.getStatus() == TicketStatus.CLOSED).count(); // ✅ ADDED
+        Map<String, Long> counts = new HashMap<>();
+        counts.put("TOTAL", (long) tickets.size());
+        counts.put("OPEN", tickets.stream().filter(t -> t.getStatus() == TicketStatus.OPEN).count());
+        counts.put("IN_PROGRESS", tickets.stream().filter(t -> t.getStatus() == TicketStatus.IN_PROGRESS).count());
+        counts.put("RESOLVED", tickets.stream().filter(t -> t.getStatus() == TicketStatus.RESOLVED).count());
+        counts.put("CLOSED", tickets.stream().filter(t -> t.getStatus() == TicketStatus.CLOSED).count());
 
-        long slaActive = tickets.stream()
+        counts.put("SLA_ACTIVE", tickets.stream()
                 .filter(t -> t.getStatus() == TicketStatus.IN_PROGRESS)
                 .filter(t -> t.getSlaDueTime() != null)
                 .filter(t -> now.isBefore(t.getSlaDueTime()))
-                .count();
+                .count());
 
-
-        long slaBreached = tickets.stream()
+        counts.put("SLA_BREACHED", tickets.stream()
                 .filter(t -> t.getSlaDueTime() != null)
                 .filter(t -> now.isAfter(t.getSlaDueTime()))
-                .count();
-
-        Map<String, Long> counts = new HashMap<>();
-        counts.put("TOTAL", total);
-        counts.put("OPEN", open);
-        counts.put("IN_PROGRESS", inProgress);
-        counts.put("RESOLVED", resolved);
-        counts.put("CLOSED", closed);          // ✅ NEW
-        counts.put("SLA_ACTIVE", slaActive);
-        counts.put("SLA_BREACHED", slaBreached);
+                .count());
 
         return counts;
     }

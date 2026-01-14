@@ -27,6 +27,10 @@ public class Ticket {
     // ✅ KEEP ONLY ONE createdAt & updatedAt
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
+    private LocalDateTime assignedAt;
+    private LocalDateTime resolvedAt;
+    private LocalDateTime closedAt;
+
 
     // ✅ SLA FIELDS
     private LocalDateTime slaDueTime;
@@ -34,6 +38,10 @@ public class Ticket {
 
     @ManyToOne
     private User customer;
+
+    @Column(name = "ticket_id", unique = true)
+    private String ticketId;
+
 
     @ManyToOne
     private User assignedEngineer;

@@ -111,7 +111,7 @@ public class TicketServiceImpl implements TicketService {
             if (ticket.getStatus() == TicketStatus.OPEN &&
                     ticket.getAssignedEngineer() != null &&
                 ticket.getSeverity() != null &&
-                        !ticket.getSeverity().isBlank()){
+                    !ticket.getSeverity().isBlank()){
                 ticket.setStatus(TicketStatus.IN_PROGRESS);
             }
         }
